@@ -207,6 +207,19 @@ export class IonSyncSettingsTab extends PluginSettingTab {
               ),
           },
           {
+            name: "Low-power mode",
+            desc:
+              "For slow or battery-powered devices. Waits a little longer before uploading, checks the config " +
+              "folder every 5 minutes instead of every 30 seconds, re-uploads a large file that keeps changing at " +
+              "most every few minutes, and paces catch-up syncs so Obsidian stays responsive. " +
+              "Edits to notes still sync within a few seconds.",
+            build: (s) =>
+              s.addToggle((t) =>
+                t.setValue(p.settings.lowPowerMode ?? false)
+                  .onChange(async (v) => { p.settings.lowPowerMode = v; await p.saveSettings(); p.xSync?.applyPowerProfile(); })
+              ),
+          },
+          {
             name: "Notifications",
             desc: "0 = none, 1 = errors only, 2 = all",
             build: (s) =>
@@ -260,14 +273,30 @@ export class IonSyncSettingsTab extends PluginSettingTab {
           {
             name: "Max file size (MB)",
             desc:
-              "Files larger than this are skipped — they will not be hashed, uploaded, or downloaded. " +
-              "Keep this below ~35 MB to stay within the server's 50 MB per-message WebSocket limit. " +
+              "Files larger than this are never hashed or uploaded from this device (downloads are unaffected). " +
+              "Keep it at or below the server's own limit (IONSYNC_MAX_FILE_SIZE_MB, 50 MB by default). " +
               "Existing oversized files already on the server are unaffected.",
             build: (s) =>
               s.addSlider((sl) =>
                 sl.setLimits(1, 100, 1)
                   .setValue(p.settings.maxFileSizeMB ?? 25)
                   .onChange(async (v) => { p.settings.maxFileSizeMB = v; await p.saveSettings(); p.xSync?.scheduleFullReconcile(); })
+              ),
+          },
+          {
+            name: "Attachment uploads on Wi-Fi only",
+            desc:
+              "Hold uploads of images, audio, video and PDFs while the device reports a cellular or data-saver " +
+              "connection, and send them when it doesn't. Phones and tablets only — desktops don't report their " +
+              "connection type. Downloads are not affected.",
+            build: (s) =>
+              s.addToggle((t) =>
+                t.setValue(p.settings.attachmentUploadsUnmeteredOnly ?? false)
+                  .onChange(async (v) => {
+                    p.settings.attachmentUploadsUnmeteredOnly = v;
+                    await p.saveSettings();
+                    if (!v) void p.xSync?.drainHeldUploads();
+                  })
               ),
           },
         ],
@@ -399,7 +428,9 @@ export class IonSyncSettingsTab extends PluginSettingTab {
         rows: [
           {
             name: "Excluded patterns",
-            desc: "One glob pattern per line. Lines starting with # are comments.",
+            desc:
+              "One glob pattern per line. Lines starting with # are comments. Patterns override the toggles above, " +
+              `so you can keep syncing plugins but skip a plugin's cache or index, e.g. ${configDir}/plugins/similarity/**`,
             build: (s) => {
               s.addTextArea((ta) =>
                 ta.setPlaceholder("*.log\nsecrets/**")

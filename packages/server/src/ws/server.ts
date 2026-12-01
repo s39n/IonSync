@@ -21,6 +21,8 @@ import { handleRename } from "./handlers/rename.js";
 import { handleVersionCheck } from "./handlers/versionCheck.js";
 import { handleVerifyRequest, handleVerifyMissing } from "./handlers/verify.js";
 import { ConnectionRateLimiter } from "./rateLimit.js";
+import { keepaliveVerdict, transferCounters, type TransferCounters } from "./keepalive.js";
+import type { Socket } from "node:net";
 import { isValidVaultPath } from "../paths.js";
 import { readHead } from "../head.js";
 import { checkSyncDone } from "./handlers/sync.js";
@@ -40,12 +42,19 @@ export function attachWebSocketServer(
   const wss = new WebSocketServer({ server: httpServer, maxPayload });
 
   const isAlive = new WeakMap<WebSocket, boolean>();
+  const rawSocket = new WeakMap<WebSocket, Socket>();
+  const lastCounters = new WeakMap<WebSocket, TransferCounters>();
   const rateLimiter = new ConnectionRateLimiter();
 
   const pingInterval = setInterval(() => {
     rateLimiter.sweep();
     for (const ws of wss.clients) {
-      if (isAlive.get(ws) === false) {
+      // No pong since the last ping: dead, unless data is visibly moving on the
+      // connection (a pong stuck behind a large upload) — see keepalive.ts.
+      const now = transferCounters(rawSocket.get(ws));
+      const prev = lastCounters.get(ws);
+      if (now) lastCounters.set(ws, now);
+      if (keepaliveVerdict(isAlive.get(ws) !== false, prev, now) === "dead") {
         ws.terminate();
         continue;
       }
@@ -75,6 +84,7 @@ export function attachWebSocketServer(
     ctx.peers.set(peerId, peer);
 
     isAlive.set(ws, true);
+    rawSocket.set(ws, req.socket);
     ws.on("pong", () => { isAlive.set(ws, true); });
 
     peer.send({ type: "challenge", nonce });

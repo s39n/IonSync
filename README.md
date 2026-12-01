@@ -242,6 +242,17 @@ Turn on **Enable sync** and the status bar shows the connection. Repeat on each 
 
 4. **Configure** in Settings → IonSync using the table above.
 
+### Low-power and metered devices
+
+A tablet or older laptop can spend a lot of CPU and network keeping a large vault in sync, especially when another plugin rewrites a big cache file every few seconds. Settings that help:
+
+- **Low-power mode** (Sync section): waits longer after an edit before uploading (about 2 s for notes, 20 s for settings files), checks the config folder every 5 minutes instead of every 30 s, spaces out repeat uploads of large files more, and paces the catch-up after reconnecting. Edits still reach other devices within a few seconds.
+- **Attachment uploads on Wi-Fi only**: images, audio, video and PDFs changed on this device wait while the connection reports itself as metered (where the platform exposes that), then upload once it isn't. Downloads are unaffected.
+- **Max file size**: files above the limit are never hashed or uploaded from this device. Downloads are unaffected; the server has its own limit (`IONSYNC_MAX_FILE_SIZE_MB`).
+- **Excluded paths**: your own patterns now win over the built-in config-sync rules, so `.obsidian/plugins/similarity/**` (or any plugin's cache) stops syncing even with "Installed community plugins" sync on. Each device then builds that cache itself.
+
+Whatever the settings, a file being rewritten over and over is uploaded at most once every 30 s (files over 1 MB) or 2 min (over 10 MB), and never faster than the connection drains, so a churning cache can't flood the link. After a few throttled rounds IonSync shows a notice naming the file and suggesting an exclusion. Turn on **Debug logging** to see what triggered each upload (`[upload] … edit / config-poll / reconcile / server-request`).
+
 ### Auto-update
 
 **Off by default** in `docker-compose.yml` (`IONSYNC_PLUGIN_AUTOUPDATE=0`): devices sync on the plugin version they have and update through the community store. A device that is offered a server update does not sync until it has applied the update and Obsidian has been restarted, so only set `IONSYNC_PLUGIN_AUTOUPDATE=1` if you want the server to distribute its own signed build and can restart every device. The rest of this section describes that mode.

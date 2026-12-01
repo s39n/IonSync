@@ -10,6 +10,35 @@ import type { SyncContext } from "../context.js";
 /** How long a landed upload is remembered (plugin replays expire after 7 days). */
 export const LANDED_LEDGER_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
+/**
+ * Trim one path's version history down to `keep` versions. Returns how many
+ * version rows were removed. Used by the periodic cleanup for every path, and
+ * right after an upload for hidden/config paths (see fileData), which a plugin
+ * can rewrite every few seconds — e.g. a 23 MB embeddings cache stored ~100
+ * versions (2+ GB) in half an hour before the hourly cleanup ran.
+ *
+ * Trims by ARRIVAL order (row id), never the head's row, and deletes a version
+ * file only once no remaining row references its mtime. Trimming by device
+ * mtime could delete the real head when a device clock ran ahead and left a
+ * stale version with a larger mtime.
+ */
+export function trimVersions(ctx: SyncContext, filePath: string, keep: number): number {
+  const { db, storage } = ctx;
+  const toTrim = db.getVersionRowsToTrim(filePath, keep);
+  if (toTrim.length === 0) return 0;
+  for (const row of toTrim) db.deleteVersionRowById(row.id);
+  const inUse = db.getVersionMtimesInUse(filePath);
+  try {
+    for (const m of new Set(toTrim.map((r) => r.mtime))) {
+      if (!inUse.has(m)) storage.deleteVersion(filePath, m);
+    }
+  } catch (e) {
+    pushLog(ctx, `[cleanup] skipped version trim for ${JSON.stringify(filePath)}: ${e instanceof Error ? e.message : String(e)}`);
+    return 0;
+  }
+  return toTrim.length;
+}
+
 export class SyncCleanup {
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -36,23 +65,7 @@ export class SyncCleanup {
     const allPaths = db.getAllFilePaths();
     let trimmedCount = 0;
     for (const filePath of allPaths) {
-      // Trim by ARRIVAL order (row id), never the head's row, and delete a
-      // version file only once no remaining row references its mtime. Trimming
-      // by device mtime could delete the real head when a device clock ran
-      // ahead and left a stale version with a larger mtime.
-      const toTrim = db.getVersionRowsToTrim(filePath, versionsPerFile);
-      if (toTrim.length === 0) continue;
-      for (const row of toTrim) db.deleteVersionRowById(row.id);
-      const inUse = db.getVersionMtimesInUse(filePath);
-      try {
-        for (const m of new Set(toTrim.map((r) => r.mtime))) {
-          if (!inUse.has(m)) storage.deleteVersion(filePath, m);
-        }
-      } catch (e) {
-        pushLog(this.ctx, `[cleanup] skipped version trim for ${JSON.stringify(filePath)}: ${e instanceof Error ? e.message : String(e)}`);
-        continue;
-      }
-      trimmedCount += toTrim.length;
+      trimmedCount += trimVersions(this.ctx, filePath, versionsPerFile);
     }
 
     // 2. Hard-delete tombstones every device has already synced past.

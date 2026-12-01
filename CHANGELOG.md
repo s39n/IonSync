@@ -6,6 +6,30 @@ landed before. Earlier history is in `git log`.
 
 ## Unreleased
 
+### Added
+- Plugin: **Low-power mode** (longer upload delays, 5-minute config poll,
+  paced catch-up) and **Attachment uploads on Wi-Fi only**. Debug logging
+  records what triggered each upload.
+
+### Fixed
+- A plugin cache rewritten every few seconds (e.g. Similarity's 20–30 MB
+  index) was re-uploaded on every write with no backpressure. The send buffer
+  grew without bound, the server's keepalive dropped the socket mid-transfer,
+  the device reconnected and re-downloaded its own uploads, and every other
+  device received each copy — constant CPU, disk and network on the uploading
+  device. Uploads now wait for the socket to drain, coalesce while one is in
+  flight, and repeat uploads of the same large file are spaced (30 s over
+  1 MB, 2 min over 10 MB). A notice suggests excluding a file that keeps
+  getting throttled.
+- Excluded-path patterns now take precedence over the config-sync rules, so
+  excluding a plugin's folder works with "Installed community plugins" on.
+- Files above **Max file size** are no longer hashed or uploaded.
+- Server: a device whose pong is queued behind a large upload is no longer
+  dropped as dead while data is still moving.
+- Server: hidden/config files keep only `versionsPerFile` versions as they are
+  written (they piled up until the hourly cleanup — about 100 copies of one
+  cache file in 30 minutes).
+
 ### Changed
 - `IONSYNC_PLUGIN_AUTOUPDATE` switch; the compose file now defaults it to off.
   A device offered a server plugin update did not sync until it had applied it
