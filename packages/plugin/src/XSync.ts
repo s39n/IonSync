@@ -6,6 +6,7 @@ import { Storage } from "./Storage.js";
 import { XNotify, NotifyType, STATUS_WARN, STATUS_OK, STATUS_ERROR, STATUS_SYNC } from "./XNotify.js";
 import { XTimeouts } from "./XTimeouts.js";
 import { ExclusionFilter } from "./ExclusionFilter.js";
+import { repeatUploadWaitMs, fmtBytes } from "./pacing.js";
 import Utils from "./Utils.js";
 import { PLUGIN_UPDATE_PUBKEY } from "./updateKey.js";
 import { appInternals, vaultOnRaw, vaultOnFileEvent } from "./obsidian-internals.js";
@@ -34,6 +35,20 @@ const BG_CONFIRM_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  *  the OS froze the app; treat it as unconfirmed too. */
 const BG_RECENT_MS = 10_000;
 
+/** Upload backpressure: don't start reading/encoding the next file until the
+ *  socket has sent all but this many bytes of the previous one. */
+const UPLOAD_LOW_WATER = 512 * 1024;
+/** Give up waiting for the socket to drain after this long and send anyway. */
+const UPLOAD_DRAIN_TIMEOUT_MS = 120_000;
+/** "This file keeps changing" notice: this many uploads in a row of one ≥5 MB
+ *  file that each had changed again inside the repeat-upload gap (see
+ *  pacing.ts) — almost always a plugin cache or index that should be excluded. */
+const CHURN_NOTICE_STREAK = 3;
+const CHURN_NOTICE_MIN_BYTES = 5 * 1024 * 1024;
+/** Config-folder safety poll interval (the "raw" event is the primary detector). */
+const CONFIG_POLL_MS = 30_000;
+const CONFIG_POLL_LOW_POWER_MS = 5 * 60_000;
+
 /**
  * One unconfirmed upload. `sent` is the key distinction:
  *   - true  → the bytes were handed to an open socket and MAY have landed; the
@@ -51,8 +66,27 @@ const BG_RECENT_MS = 10_000;
  */
 interface ConfirmEntry { path: string; t: number; sha1?: string; baseSha1?: string; originBaseSha1?: string; sent?: boolean }
 
-/** Outcome of _sendFileEvent. */
-type SendResult = "sent" | "unsent" | "unchanged" | "unreadable" | "superseded" | "missing" | "offline";
+/** Outcome of _sendFileEvent. The last three mean "handled, will go later":
+ *  coalesced (an upload of this path is already running and will re-run with
+ *  the latest content), deferred (waiting out the repeat-upload gap or a metered
+ *  connection), toolarge (above this device's max file size; never sent). */
+type SendResult = "sent" | "unsent" | "unchanged" | "unreadable" | "superseded" | "missing" | "offline"
+  | "coalesced" | "deferred" | "toolarge";
+
+/** What caused an upload — shown in the activity log and debug console. */
+type UploadTrigger = "edit" | "config-change" | "config-poll" | "reconcile" | "server-request"
+  | "replay" | "manual" | "throttled" | "unmetered";
+
+/** Options for _sendFileEvent. Everything but `trigger` is used by the
+ *  background replay; see _sendFileEventNow. */
+interface SendOpts {
+  resend?: boolean | "auto";
+  baseSha1?: string;
+  originBaseSha1?: string;
+  expectSha1?: string;
+  lastSent?: { sha1: string; baseSha1?: string; originBaseSha1?: string };
+  trigger?: UploadTrigger;
+}
 
 export class XSync {
   isSyncing = false;
@@ -79,6 +113,29 @@ export class XSync {
   private unsentSessionEvents: Record<string, { action: VaultAction; file: TAbstractFile }> = {};
   private activityLog: string[] = [];
   private readonly MAX_ACTIVITY = 200;
+
+  // ── Upload pacing (see _sendFileEvent) ──
+  /** Paths with an upload being read/encoded/sent right now. */
+  private _uploadInFlight = new Set<string>();
+  /** Serialises reconcile / server-requested uploads (see _uploadFile). */
+  private _uploadChain: Promise<void> = Promise.resolve();
+  /** Paths that changed again while their upload was in flight: re-run once
+   *  (value: whether any of those requests was forced). */
+  private _uploadAgain = new Map<string, boolean>();
+  /** path → when it was last uploaded, and how big it was. */
+  private _lastUpload = new Map<string, { t: number; size: number }>();
+  /** path → timer for an upload held back by the repeat-upload gap. */
+  private _throttleTimers = new Map<string, number>();
+  /** path → consecutive uploads that had changed again inside the gap. */
+  private _churnStreak = new Map<string, number>();
+  /** Paths already warned about (once per session). */
+  private _churnWarned = new Set<string>();
+  /** Paths already logged as over the size limit (once per session). */
+  private _tooLargeLogged = new Set<string>();
+  /** Attachment uploads held while the connection is metered. */
+  private _meteredUploads = new Set<string>();
+  private _connectionListener: (() => void) | null = null;
+  private _drainingDeferred = false;
 
   private syncUpCount = 0;
   private syncDownCount = 0;
@@ -417,11 +474,19 @@ export class XSync {
     this.eventRefs["active-leaf-change"] = this.plugin.app.workspace.on("active-leaf-change", onFocus);
     this.eventRefs["layout-change"] = this.plugin.app.workspace.on("layout-change", onFocus);
 
-    // 30s safety net; the "raw" event (see _registerRawEvent) is the primary,
-    // near-instant config-change detector. The poll catches anything raw misses
-    // (mobile) without the old every-5s adapter.list() churn on slow devices.
-    this.configCheckInterval = window.setInterval(() => { void this._checkConfigFiles(); }, 30_000);
+    // Safety net (30s, or 5 min in low-power mode); the "raw" event (see
+    // _registerRawEvent) is the primary, near-instant config-change detector.
+    // The poll catches anything raw misses (mobile).
+    this.applyPowerProfile();
     this._syncWatchdog = window.setInterval(() => this._checkSyncStall(), 15_000);
+
+    // Attachment uploads held for a metered connection go out as soon as the
+    // connection stops being metered.
+    const conn = (navigator as unknown as { connection?: EventTarget }).connection;
+    if (conn && typeof conn.addEventListener === "function") {
+      this._connectionListener = () => { void this.drainHeldUploads(); };
+      conn.addEventListener("change", this._connectionListener);
+    }
 
     this.ws.on((event) => {
       switch (event.type) {
@@ -450,6 +515,14 @@ export class XSync {
     this._recentlyApplied.clear();
     for (const t of this._rawDebounce.values()) window.clearTimeout(t);
     this._rawDebounce.clear();
+    for (const t of this._throttleTimers.values()) window.clearTimeout(t);
+    this._throttleTimers.clear();
+    this._uploadAgain.clear();
+    if (this._connectionListener) {
+      const conn = (navigator as unknown as { connection?: EventTarget }).connection;
+      conn?.removeEventListener?.("change", this._connectionListener);
+      this._connectionListener = null;
+    }
     if (this._reconcileDebounce) { window.clearTimeout(this._reconcileDebounce); this._reconcileDebounce = null; }
     if (this.configCheckInterval !== null) {
       window.clearInterval(this.configCheckInterval);
@@ -526,7 +599,7 @@ export class XSync {
         // Fire the upload without awaiting — lets the message queue keep processing
         // while multiple uploads run concurrently.  The server bounds concurrency
         // via UPLOAD_BATCH (pendingUploads set) so we never flood the connection.
-        if (msg.result === "client_newer") void this._uploadFile(msg.path);
+        if (msg.result === "client_newer") void this._uploadFile(msg.path, "server-request");
         else if (msg.result === "conflict") {
           // Server detected a concurrent edit and kept its version. Our local
           // content was preserved server-side as a "(Conflicted Copy …)" file,
@@ -585,6 +658,12 @@ export class XSync {
               this._scheduleCursorCheckpoint();
             }
           }
+        }
+        // Low-power mode: a short pause between files of a catch-up batch keeps
+        // the UI and disk responsive on a slow device. Live pushes (someone
+        // else's edit arriving) are applied without delay.
+        if (msg.session && this.plugin.settings.lowPowerMode) {
+          await new Promise((r) => window.setTimeout(r, 15));
         }
         break;
       }
@@ -883,7 +962,7 @@ export class XSync {
         this._recentlyApplied.set(file.path, Date.now());
 
         this._reloadObsidianConfig(file.path);
-        this.addActivity("down", file.path);
+        this.addActivity("down", file.path, fmtBytes(payload.length));
         this.syncDownCount++;
 
         // If we accepted an unencrypted server push, re-upload it encrypted
@@ -1042,6 +1121,10 @@ export class XSync {
    * off stops future syncing without deleting existing copies from other devices.
    */
   scheduleFullReconcile(): void {
+    // The filter compiles the exclusion patterns once, so rebuild it now: an
+    // edited exclusion list used to reach only the startup scan, never live
+    // events, until Obsidian was restarted.
+    if (this.inited) this.exclusionFilter = new ExclusionFilter(this.plugin.settings, this.plugin.app.vault.configDir);
     if (this._reconcileDebounce) window.clearTimeout(this._reconcileDebounce);
     this._reconcileDebounce = window.setTimeout(() => {
       this._reconcileDebounce = null;
@@ -1148,6 +1231,9 @@ export class XSync {
     // order anyway). Bounds memory after a large bootstrap.
     this._appliedSeq.clear();
     this.isSyncing = false;
+    // Attachment uploads held for a metered connection: send them if this
+    // (re)connection isn't metered. Not awaited: it runs alongside live sync.
+    void this.drainHeldUploads();
 
     if (!complete) {
       // A file in this bootstrap failed to apply, so we did NOT mark it complete —
@@ -1381,7 +1467,7 @@ export class XSync {
     this.plugin.log(`[IonSync] Cursor reconcile: uploading ${changed.length} local change(s)`);
     for (const path of changed) {
       if (!this.ws.isConnected) break;
-      try { await this._uploadFile(path); }
+      try { await this._uploadFile(path, "reconcile"); }
       catch (e) { this.plugin.log(`[IonSync] reconcile upload failed for ${path}: ${Utils.errorMessage(e)}`); }
     }
   }
@@ -1435,7 +1521,39 @@ export class XSync {
     await this.storage.saveDeleteQueue(this.deleteQueue);
   }
 
-  private async _uploadFile(path: string): Promise<void> {
+  /**
+   * Upload a path the startup reconcile found changed, or that the server asked
+   * for (client_newer). Same rules as live uploads: max file size, attachments
+   * held while metered, and one upload at a time behind socket backpressure —
+   * a burst of server requests used to read and queue every file at once.
+   */
+  private async _uploadFile(path: string, trigger: UploadTrigger = "server-request"): Promise<void> {
+    if (!this.ws.isConnected) return;
+    // Background flush keeps its exact semantics (send now, no waiting).
+    if (this._forceFullDepth > 0) return this._uploadFileNow(path, trigger);
+
+    const st = await this.plugin.app.vault.adapter.stat(path).catch(() => null);
+    if (st?.type === "file") {
+      if (this._holdAttachment(path)) {
+        if (!this._meteredUploads.has(path)) this.addActivity("hold", path, "upload held: metered connection");
+        this._meteredUploads.add(path);
+        return;
+      }
+      const maxBytes = (this.plugin.settings.maxFileSizeMB ?? 25) * 1024 * 1024;
+      if (st.size > maxBytes) { this._logTooLarge(path, st.size); return; }
+    }
+
+    const run = this._uploadChain.then(async () => {
+      if (!this.ws.isConnected) return;
+      const drained = await this.ws.waitForDrain(UPLOAD_LOW_WATER, UPLOAD_DRAIN_TIMEOUT_MS);
+      if (drained === "closed") return;
+      await this._uploadFileNow(path, trigger);
+    });
+    this._uploadChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async _uploadFileNow(path: string, trigger: UploadTrigger): Promise<void> {
     if (!this.ws.isConnected) return;
 
     const hardcodedBinaryCheck = /\.(jpeg|jpg|png|gif|bmp|webp|ico|svg|pdf|mp3|mp4|wav|mov|zip|rar|7z)$/i.test(path);
@@ -1523,7 +1641,8 @@ export class XSync {
       }]);
     }
     if (shadowToWrite !== null) await this.storage.writeShadow(path, shadowToWrite);
-    this.addActivity("up", path);
+    if (isContent) this._noteUpload(path, entry.size ?? contentBytes?.length ?? 0, trigger);
+    else this.addActivity("up", path);
     this.syncUpCount++;
     // Feed the stall watchdog: a large offline reconcile (e.g. a full reseed of a
     // 20k-file vault) uploads steadily but produces no *download* progress, so
@@ -1577,7 +1696,7 @@ export class XSync {
       this._rawDebounce.set(path, window.setTimeout(() => {
         this._rawDebounce.delete(path);
         void this._processRawConfig(path);
-      }, 400));
+      }, this.plugin.settings.lowPowerMode ? 2_000 : 400));
     });
   }
 
@@ -1595,7 +1714,7 @@ export class XSync {
       // between devices forever (observed as a ~2s .rss-dashboard-data/feeds
       // re-save storm). Folders need no live event: they're created implicitly
       // when a child file lands (ensureParentDir) and captured by the reconcile.
-      if (stat && stat.type === "file") await this._sendFileEvent({ path } as TAbstractFile, false);
+      if (stat && stat.type === "file") await this._sendFileEvent({ path } as TAbstractFile, false, { trigger: "config-change" });
     } catch { /* removed mid-flight or adapter hiccup — the poll will catch up */ }
     this.xNotify.updatePendingCount(Object.keys(this.unsentSessionEvents).length);
   }
@@ -1792,11 +1911,16 @@ export class XSync {
     // still batching a typing burst (the prior 2s floor felt laggy). A larger
     // delayedSync setting is still honored. Config files keep a 5s delay — they
     // flap constantly and have no merge value.
-    let delay = Math.max(this.plugin.settings.delayedSync ?? 0, 0.75);
-    if (file.path.startsWith(this.plugin.app.vault.configDir + "/")) delay = 5;
+    // Low-power mode: a longer floor for notes and config (fewer, larger batches
+    // of work); the delayedSync setting still wins when it is larger.
+    const lowPower = this.plugin.settings.lowPowerMode;
+    const isConfig = file.path.startsWith(this.plugin.app.vault.configDir + "/");
+    let delay = Math.max(this.plugin.settings.delayedSync ?? 0, lowPower ? 2 : 0.75);
+    if (isConfig) delay = lowPower ? 20 : 5;
+    const trigger: UploadTrigger = isConfig || file.path.startsWith(".") || file.path.includes("/.") ? "config-change" : "edit";
 
     this.xTimeouts.set(file.path, delay * 1_000, async () => {
-      const result = await this._sendFileEvent(file, forceChanged);
+      const result = await this._sendFileEvent(file, forceChanged, { trigger });
       // The socket dropped during the debounce (a network blip, a cellular
       // handoff). Queue the edit exactly like one made while offline, so the
       // next sync() sends it — otherwise it would sit unsynced until the note
@@ -1823,17 +1947,174 @@ export class XSync {
   private async _sendFileEvent(
     file: TAbstractFile,
     forceChanged: boolean,
-    opts: {
-      resend?: boolean | "auto";
-      baseSha1?: string;
-      originBaseSha1?: string;
-      expectSha1?: string;
-      lastSent?: { sha1: string; baseSha1?: string; originBaseSha1?: string };
-    } = {},
+    opts: SendOpts = {},
+  ): Promise<SendResult> {
+    const path = file.path;
+    // Background flush / reconnect replay keep their exact semantics: no
+    // waiting and no coalescing — they race the OS freezing the app, and the
+    // replay ledger depends on every send being attempted right now.
+    if (this._forceFullDepth > 0 || opts.resend !== undefined) {
+      return this._sendFileEventNow(file, forceChanged, opts);
+    }
+    if (!this.ws.isConnected) return "offline";
+
+    // Metered connection: hold attachments until it isn't (see _drainDeferred).
+    if (!forceChanged && this._holdAttachment(path)) {
+      if (!this._meteredUploads.has(path)) this.addActivity("hold", path, "upload held: metered connection");
+      this._meteredUploads.add(path);
+      return "deferred";
+    }
+
+    // One upload per path at a time. A change that lands while this path is
+    // being read, encrypted or sent marks it dirty; it re-runs once afterwards
+    // and reads the file then, so only the latest content is ever sent again.
+    if (this._uploadInFlight.has(path)) {
+      this._uploadAgain.set(path, (this._uploadAgain.get(path) ?? false) || forceChanged);
+      return "coalesced";
+    }
+
+    // Repeat-upload gap for large files: see _repeatUploadWait.
+    if (!forceChanged) {
+      const wait = this._repeatUploadWait(path);
+      if (wait > 0) {
+        this._scheduleThrottled(path, wait);
+        return "deferred";
+      }
+    }
+
+    this._uploadInFlight.add(path);
+    try {
+      // Backpressure: don't read and encrypt the next file while the socket is
+      // still sending the previous one (see WsManager.waitForDrain).
+      const drained = await this.ws.waitForDrain(UPLOAD_LOW_WATER, UPLOAD_DRAIN_TIMEOUT_MS);
+      if (drained === "closed") return "offline";
+      if (drained === "timeout") {
+        this.plugin.log(`[pacing] socket still has ${fmtBytes(this.ws.bufferedAmount)} queued after ${UPLOAD_DRAIN_TIMEOUT_MS / 1000}s — sending ${path} anyway`);
+      }
+      return await this._sendFileEventNow(file, forceChanged, opts);
+    } finally {
+      this._uploadInFlight.delete(path);
+      if (this._uploadAgain.has(path)) {
+        const force = this._uploadAgain.get(path) === true;
+        this._uploadAgain.delete(path);
+        void this._sendLater(path, opts.trigger ?? "edit", force);
+      }
+    }
+  }
+
+  /**
+   * Repeat-upload gap. A file of at least CHURN_MIN_BYTES that changes again
+   * soon after its last upload waits until the gap has passed; whatever is on
+   * disk then is what goes up. Notes are far below the threshold and are never
+   * delayed. This bounds a plugin that rewrites a big cache every few seconds
+   * (observed: a 30 MB embeddings index, re-uploaded every ~4 s) to one upload
+   * per gap instead of one per write.
+   */
+  private _repeatUploadWait(path: string): number {
+    return repeatUploadWaitMs(this._lastUpload.get(path), Date.now(), this.plugin.settings.lowPowerMode ?? false);
+  }
+
+  private _scheduleThrottled(path: string, wait: number): void {
+    // Already scheduled: that upload will read the latest content when it fires.
+    if (this._throttleTimers.has(path)) return;
+    this.plugin.log(`[pacing] ${path} changed again soon after its last upload — next upload in ${Math.ceil(wait / 1000)}s`);
+    this._throttleTimers.set(path, window.setTimeout(() => {
+      this._throttleTimers.delete(path);
+      void this._sendLater(path, "throttled");
+    }, wait));
+  }
+
+  /** An upload started from a timer or a re-run: queue it like an offline edit
+   *  if the socket is gone, so the next sync() sends it. */
+  private async _sendLater(path: string, trigger: UploadTrigger, force = false): Promise<void> {
+    if (!this.isEnabled) return;
+    const result = await this._sendFileEvent({ path } as TAbstractFile, force, { trigger });
+    if (result === "offline") {
+      this.unsentSessionEvents[path] = { action: "modify", file: { path } as TAbstractFile };
+      this.xNotify.updatePendingCount(Object.keys(this.unsentSessionEvents).length);
+    }
+  }
+
+  /** After a successful upload: remember it for the repeat-upload gap, log it
+   *  with its size and trigger, and warn once about a file that keeps churning. */
+  private _noteUpload(path: string, size: number, trigger: UploadTrigger): void {
+    this._lastUpload.set(path, { t: Date.now(), size });
+    this.addActivity("up", path, `${fmtBytes(size)}, ${trigger}`);
+    this.plugin.log(`[upload] ${path} ${fmtBytes(size)} (trigger: ${trigger})`);
+    // "throttled" = it changed again within the gap after its previous upload.
+    // A run of those on a big file is a cache being rewritten continuously.
+    const streak = trigger === "throttled" ? (this._churnStreak.get(path) ?? 0) + 1 : 0;
+    this._churnStreak.set(path, streak);
+    if (streak >= CHURN_NOTICE_STREAK && size >= CHURN_NOTICE_MIN_BYTES && !this._churnWarned.has(path)) {
+      this._churnWarned.add(path);
+      const msg = `${path} (${fmtBytes(size)}) is being rewritten continuously and re-uploaded each time. ` +
+        "If it's a plugin cache or index, add its folder to IonSync → Exclusion list.";
+      this.plugin.warn(msg);
+      this.xNotify.showNotification(STATUS_WARN, `IonSync: ${msg}`);
+    }
+  }
+
+  private _logTooLarge(path: string, size: number): void {
+    if (this._tooLargeLogged.has(path)) return;
+    this._tooLargeLogged.add(path);
+    this.addActivity("hold", path, `${fmtBytes(size)} — over this device's ${this.plugin.settings.maxFileSizeMB ?? 25} MB limit, not uploaded`);
+    this.plugin.log(`[upload] skipped ${path}: ${fmtBytes(size)} exceeds max file size`);
+  }
+
+  // ── Metered connection (attachments on unmetered only) ─────────────────────
+
+  /** navigator.connection says cellular or data-saver. Unknown counts as unmetered. */
+  private _isMetered(): boolean {
+    const c = (navigator as unknown as { connection?: { type?: string; saveData?: boolean } }).connection;
+    return !!c && (c.type === "cellular" || c.saveData === true);
+  }
+
+  private _holdAttachment(path: string): boolean {
+    return this.plugin.settings.attachmentUploadsUnmeteredOnly && ExclusionFilter.isAttachment(path) && this._isMetered();
+  }
+
+  /**
+   * Send the attachment uploads held for a metered connection, once it isn't
+   * metered (or the setting was turned off). Downloads are not held: cursor
+   * pushes carry content inline, so holding them on the device would save no
+   * data — that needs a server-side "metadata only" hint first.
+   */
+  async drainHeldUploads(): Promise<void> {
+    if (this._drainingDeferred || !this.ws.isConnected) return;
+    if (this.plugin.settings.attachmentUploadsUnmeteredOnly && this._isMetered()) return;
+    if (this._meteredUploads.size === 0) return;
+    this._drainingDeferred = true;
+    try {
+      const ups = [...this._meteredUploads];
+      this._meteredUploads.clear();
+      this.plugin.log(`[metered] sending ${ups.length} held attachment upload(s)`);
+      for (const path of ups) await this._sendLater(path, "unmetered");
+    } finally {
+      this._drainingDeferred = false;
+    }
+  }
+
+  /** Switch the config-folder safety poll between normal and low-power pace. */
+  applyPowerProfile(): void {
+    if (this.configCheckInterval !== null) window.clearInterval(this.configCheckInterval);
+    if (!this.inited) { this.configCheckInterval = null; return; }
+    const every = this.plugin.settings.lowPowerMode ? CONFIG_POLL_LOW_POWER_MS : CONFIG_POLL_MS;
+    this.configCheckInterval = window.setInterval(() => { void this._checkConfigFiles(); }, every);
+  }
+
+  private async _sendFileEventNow(
+    file: TAbstractFile,
+    forceChanged: boolean,
+    opts: SendOpts = {},
   ): Promise<SendResult> {
     if (!this.ws.isConnected) return "offline";
     const stat = await this.plugin.app.vault.adapter.stat(file.path);
     if (!stat) return "missing";
+
+    // Max file size applies to every upload, not just the startup scan (it used
+    // to be enforced only there, so a live edit of any size went straight up).
+    const maxBytes = (this.plugin.settings.maxFileSizeMB ?? 25) * 1024 * 1024;
+    if (stat.size > maxBytes) { this._logTooLarge(file.path, stat.size); return "toolarge"; }
 
     const stored = this.storage.readMetadata(file.path);
     if (!forceChanged && stored && stored.mtime === stat.mtime && stored.size === stat.size && stored.sha1) return "unchanged";
@@ -1972,7 +2253,7 @@ export class XSync {
     }
     if (shadowToWrite !== null) await this.storage.writeShadow(file.path, shadowToWrite);
     await this.storage.writeMetadata(entry);
-    this.addActivity("up", file.path);
+    this._noteUpload(file.path, stat.size, opts.trigger ?? (opts.resend !== undefined ? "replay" : "edit"));
     return "sent";
   }
 
@@ -2465,7 +2746,7 @@ export class XSync {
     for (const path of targets) {
       try {
         const stat = await this.plugin.app.vault.adapter.stat(path);
-        if (stat) await this._sendFileEvent({ path } as TAbstractFile, false);
+        if (stat) await this._sendFileEvent({ path } as TAbstractFile, false, { trigger: "config-poll" });
       } catch { /* adapter hiccup / file removed mid-poll — skip, keep polling */ }
     }
     this.xNotify.updatePendingCount(Object.keys(this.unsentSessionEvents).length);
@@ -2533,7 +2814,7 @@ export class XSync {
           return;
         }
         try {
-          await this._uploadFile(path);
+          await this._uploadFile(path, "manual");
           done++;
           if (done % 25 === 0 || done === paths.length) {
             this.plugin.log(`[ReEncrypt] ${done}/${paths.length} files done`);
@@ -2597,12 +2878,22 @@ export class XSync {
    * rather than waiting for the next sync cycle.
    */
   async pushFile(path: string): Promise<void> {
-    await this._sendFileEvent({ path } as TAbstractFile, true);
+    await this._sendFileEvent({ path } as TAbstractFile, true, { trigger: "manual" });
   }
 
-  addActivity(direction: "up" | "down" | "delete", path: string): void {
+  /**
+   * One activity-log line. `detail` carries the size and what triggered an
+   * upload ("edit", "config-change", "throttled", …) so a busy device shows
+   * exactly what it is sending and why.
+   */
+  addActivity(direction: "up" | "down" | "delete" | "hold", path: string, detail?: string): void {
+    if (direction === "hold") {
+      this.activityLog.unshift(`[${new Date().toLocaleTimeString()}] ⏸ ${path}${detail ? `  (${detail})` : ""}`);
+      if (this.activityLog.length > this.MAX_ACTIVITY) this.activityLog.pop();
+      return;
+    }
     const icon = direction === "up" ? "\u2191" : direction === "down" ? "\u2193" : "\ud83d\uddd1";
-    this.activityLog.unshift(`[${new Date().toLocaleTimeString()}] ${icon} ${path}`);
+    this.activityLog.unshift(`[${new Date().toLocaleTimeString()}] ${icon} ${path}${detail ? `  (${detail})` : ""}`);
     if (this.activityLog.length > this.MAX_ACTIVITY) this.activityLog.pop();
   }
 

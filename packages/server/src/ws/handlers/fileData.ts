@@ -6,6 +6,7 @@ import { broadcastToPeers, checkSyncDone } from "./sync.js";
 import { isE2eeEncrypted, e2eeVersion } from "../../e2ee.js";
 import crypto from "node:crypto";
 import { readHead } from "../../head.js";
+import { trimVersions } from "../../cleanup/index.js";
 
 /**
  * Decide whether an upload fast-forwards the server head or is a concurrent
@@ -283,6 +284,16 @@ export function handleFileUpload(
     broadcastToPeers(ctx, peer, file);
     logInfo(ctx, `[file_data] saved ${file.path} (action=${file.action}, mtime=${file.mtime})`);
     pushActivity(ctx, { kind: "upload", deviceId: peer.deviceId ?? undefined, path: file.path });
+
+    // Hidden/config paths (plugin data, caches, indexes) can be rewritten every
+    // few seconds, and each version is stored in full. Trim them right away
+    // instead of letting them pile up until the hourly cleanup. Notes keep the
+    // hourly schedule: their older versions feed conflict detection (an
+    // upload's baseSha1 must still be a "known" version), while hidden/config
+    // paths are last-write-wins and never use them.
+    if (file.action === "active" && isHiddenOrConfigPath(file.path)) {
+      trimVersions(ctx, file.path, ctx.config.cleanup.versionsPerFile);
+    }
 
     // If this upload is encrypted, purge any older unencrypted versions for this
     // path. Once an encrypted copy exists the server should never push stale

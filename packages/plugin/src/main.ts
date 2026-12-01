@@ -54,6 +54,20 @@ export interface PluginSettings {
    * safely under the server's 50 MB WebSocket message cap.
    */
   maxFileSizeMB: number;
+  /**
+   * Low-power mode for slow or battery-bound devices: longer upload debounce,
+   * a much slower config-folder safety poll, a longer minimum gap between
+   * repeat uploads of large files, and short pauses while applying a catch-up
+   * so the UI stays responsive. Nothing stops syncing; it just syncs lazier.
+   */
+  lowPowerMode: boolean;
+  /**
+   * Hold uploads of images, audio, video and PDFs while the connection reports
+   * itself as cellular or data-saver, and send them once it doesn't. Detection
+   * uses navigator.connection, which mobile provides; desktops never report it,
+   * so this has no effect there. Downloads are not held (see drainHeldUploads).
+   */
+  attachmentUploadsUnmeteredOnly: boolean;
 
   // ── End-to-End Encryption ─────────────────────────────────────────────────
   /**
@@ -151,6 +165,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   keepConfigLocal: false,
   exclusionList: "",
   maxFileSizeMB: 25,
+  lowPowerMode: false,
+  attachmentUploadsUnmeteredOnly: false,
   encryptionEnabled: false,
   e2eeWriteV3: true,
   e2eeV3DefaultApplied: false,

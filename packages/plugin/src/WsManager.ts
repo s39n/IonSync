@@ -276,6 +276,31 @@ export class WsManager {
   }
 
   /**
+   * Backpressure for uploads: resolve once the socket's outgoing buffer is at
+   * or below `maxBuffered` bytes. Without this, every change to a large file
+   * queued another full copy behind the previous one: a plugin rewriting a
+   * 30 MB index every few seconds piled up hundreds of MB in the renderer, the
+   * server's keepalive ping sat behind it until the socket was dropped, and the
+   * whole backlog was thrown away. Resolves "closed" if this socket goes away,
+   * "timeout" if it never drains within `timeoutMs`.
+   */
+  waitForDrain(maxBuffered: number, timeoutMs: number): Promise<"drained" | "closed" | "timeout"> {
+    const sock = this.ws;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return Promise.resolve("closed");
+    if (sock.bufferedAmount <= maxBuffered) return Promise.resolve("drained");
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve) => {
+      const tick = (): void => {
+        if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) { resolve("closed"); return; }
+        if (sock.bufferedAmount <= maxBuffered) { resolve("drained"); return; }
+        if (Date.now() >= deadline) { resolve("timeout"); return; }
+        window.setTimeout(tick, 250);
+      };
+      window.setTimeout(tick, 250);
+    });
+  }
+
+  /**
    * Send a message. Returns true only if it was handed to an OPEN socket —
    * callers that record "this is now synced" must not do so on false.
    */
