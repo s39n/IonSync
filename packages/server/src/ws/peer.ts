@@ -43,6 +43,36 @@ export interface SyncPeer {
   disconnect(reason?: string): void;
 }
 
+/** Largest single WebSocket frame the server writes; bigger messages go out as fragments. */
+export const FRAGMENT_BYTES = 1024 * 1024;
+
+/**
+ * Send one message, splitting anything over FRAGMENT_BYTES into continuation
+ * frames (the receiver still gets one message).
+ *
+ * Why: Node counts a socket write as "in flight" until its last byte leaves, so
+ * one 40 MB frame to a slow reader (an e-reader at ~0.5 MB/s needs ~80 s) shows
+ * zero send progress to the keepalive sweep for its whole duration, and the
+ * server dropped the connection after two sweeps without a pong. With 1 MB
+ * fragments each write completes on its own and progress is visible.
+ */
+export function sendFragmented(
+  ws: Pick<WebSocket, "send">,
+  frame: string | Uint8Array,
+  fragmentBytes = FRAGMENT_BYTES,
+): void {
+  const binary = typeof frame !== "string";
+  const bytes = binary ? frame : Buffer.from(frame, "utf8");
+  if (bytes.length <= fragmentBytes) {
+    ws.send(frame);
+    return;
+  }
+  for (let off = 0; off < bytes.length; off += fragmentBytes) {
+    const end = Math.min(off + fragmentBytes, bytes.length);
+    ws.send(bytes.subarray(off, end), { binary, fin: end === bytes.length });
+  }
+}
+
 export function createPeer(id: string, nonce: string, ws: WebSocket): SyncPeer {
   const peer: SyncPeer = {
     id,
@@ -63,7 +93,7 @@ export function createPeer(id: string, nonce: string, ws: WebSocket): SyncPeer {
         // this peer negotiated "binary_frames"; otherwise a JSON string
         // (base64ing any raw bytes back into `content`). ws sends a
         // Uint8Array as a binary frame and a string as a text frame.
-        ws.send(encodeFrame(msg, this.caps.includes(BINARY_FRAMES_CAP)));
+        sendFragmented(ws, encodeFrame(msg, this.caps.includes(BINARY_FRAMES_CAP)));
       }
     },
 
